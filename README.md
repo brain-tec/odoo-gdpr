@@ -8,6 +8,65 @@ Privacy program management for the General Data Protection Regulation (GDPR).
 |---|---|
 | `gdpr_inventory` | Record of processing activities (Art. 30), consent register, retention rules |
 | `gdpr_inventory_tier_validation` | Tier validation on the inventory before it can be activated |
+| `gdpr_portal` | Portal where data subjects see, download and manage their own data |
+| `gdpr_law` | Regulation (EU) 2016/679 as structured, citable data (99 articles, 173 recitals) |
+| `gdpr_law_se` | SFS 2018:218 from the Riksdag, with per-provision periods of force |
+| `gdpr_inventory_templates` | Business-type templates that seed a register — eight verticals, including third-country transfer mechanisms |
+
+## What `gdpr_law` does
+
+The regulation as data, so an inventory can cite the provision it relies on
+instead of a six-way flag.
+
+- **99 articles, 388 paragraphs, 348 points, 173 recitals** — extracted from the
+  authentic EUT publication bundled at
+  `gdpr_inventory/docs/CELEX_32016R0679_SV_TXT.pdf` (L 119/1, 4.5.2016,
+  Swedish, `author = Publications Office`).
+- **Citable down to the point.** `Article.resolve_reference("6.1(f)")` returns
+  exactly one sentence. A reference that resolves to nothing raises instead of
+  silently returning an empty recordset.
+- **Provenance, not trust.** Each source records publisher, EUT reference,
+  CELEX and the SHA-256 of the file it came from. `action_verify()` compares
+  the checksum and reports a mismatch without ever rewriting the corpus.
+- **Static by design.** No cron fetches the regulation. EUR-Lex answers 202
+  behind an AWS WAF challenge, and the CELLAR RDF is 62 MB of ontology — the
+  bundled PDF is the source of record.
+- **Searchable by meaning.** Articles are OKF concepts (`kind = knowledge`,
+  `personal_data = false`), and three `ai.tool` records — `gdpr_law_search`,
+  `gdpr_law_get`, `gdpr_law_interpret` — let an agent find a provision, read
+  it, and apply it to the company. No tool calls an LLM itself, and the skill
+  carries the no-legal-advice boundary.
+
+### Extracting the corpus
+
+The data XML is committed. To regenerate it after changing the extractor:
+
+```bash
+python3 scripts/extract_gdpr_pdf.py \
+    --pdf gdpr_inventory/docs/CELEX_32016R0679_SV_TXT.pdf \
+    --out gdpr_law/data
+python3 scripts/test_extract.py
+```
+
+The extractor is not in the manifest and never runs on install. The tests
+assert specific provisions — article 6.1 has six points and not twelve,
+article 30.1(d) is categories of recipients, recital 165 is not GDPR article
+17 — because a count can be right while the segmentation is wrong.
+
+## What `gdpr_law_se` does
+
+- **SFS 2018:218 as provisions**, fetched from `data.riksdagen.se` by document
+  id (free-text search does not find the act).
+- **Periods of force per provision.** The act contains `1 kap. 3 §` twice —
+  once ceasing and once entering into force on 2027-01-01 — and both are kept,
+  so an inventory can be explained with the law in force on its date.
+- **A sync that reports before it writes.** Added, changed and removed
+  provisions are shown first; the wizard requires an explicit *Apply*. An
+  unchanged sync writes no rows.
+
+⚠ **Frozen test copy.** `gdpr_law_se/tests/data/` holds a copy of the act text
+so tests never touch the network. When the act is amended, that copy must be
+refreshed or the tests assert an old wording.
 
 ## What `gdpr_inventory` does
 
@@ -62,3 +121,74 @@ basis and no withdrawn consents therefore restricts nothing — by design.
 
 - Odoo 18.0
 - `mail`, `document_page`, `data_recycle`
+
+## What `gdpr_inventory_templates` does
+
+A fresh installation of `gdpr_inventory` has zero inventories, zero categories
+and zero data types — the first meeting with the module is a blank form. It is
+also a form most people fill in the same way, badly: the purpose is vague, the
+retention period is a guess, and the row that would have mattered is missing.
+
+`law_packages` (in odoo-management-system) answers a neighbouring question —
+*which laws apply to a restaurant?* It does not answer *which processing
+activities does a restaurant perform, and why may it?* Only the second question
+produces an Article 30 register. This module is the second question.
+
+### Delivered verticals
+
+IT operations · consulting · restaurant · construction · workshop (consumer
+vehicle repair) · accounting · insurance broker / investment advice · law firm.
+
+Rows carry purpose, legal basis with the canonical article reference, the
+Swedish qualifier where SFS 2018:218 restricts the ground, the bearing statute,
+categories of data subjects and personal data, recipient categories, retention
+period, restriction method, and the third-country transfer mechanism.
+
+### The transfer question
+
+Every row can state which Chapter V mechanism makes its transfer lawful —
+adequacy, SCC, BCR, derogation, or none — whether a transfer impact assessment
+is required, and which supplementary measures make it acceptable.
+
+Two regimes get explicit treatment rather than a hopeful note:
+
+- **United States** — the Data Privacy Framework is an adequacy decision,
+  valid but under appeal (T-553/23 dismissed, C-703/25 P pending). It covers
+  only certified organisations: an uncertified recipient has no adequacy at
+  all, and needs SCC plus a TIA.
+- **China** — no adequacy. One of the three PIPL mechanisms is required, and
+  splitting transfers to stay below a threshold is expressly prohibited.
+
+For a law firm the question is not a compliance chore but a professional duty:
+rule 2.1–2.4 of the Bar Association's rules and 5:6 of the Code of Judicial
+Procedure make the lawyer personally responsible for secrecy, so the
+client-matter row states `transfer_tool = none` with a reason instead of an SCC
+row with a hopeful note. The IT row carries the actual exposure.
+
+Templates carry the *question* and the structure of the answer, never a list of
+named suppliers — a hard-coded supplier list is wrong within a year.
+
+### What it refuses
+
+- A template applied without the officer confirming that purposes and retention
+  periods were reviewed.
+- A row whose article reference disagrees with its legal basis.
+- A retention period of zero on an active row.
+- A transfer mechanism with no third country named (Art. 30.1(e)).
+- A required TIA with no supplementary measures named.
+
+Created inventories start as `draft` and record which template and template row
+produced them. Nothing is activated automatically.
+
+### Verifying the citations
+
+```bash
+python3 gdpr_inventory_templates/scripts/verify_template_laws.py [--online]
+```
+
+Classifies every citation as `OK`, `MYNDIGHET` (AFS/LIVSFS/BFS/…), `ICKE-SFS`
+(DPF decision, SCC, PIPL, CAC rules, professional conduct rules) or `FEL`. Only
+`FEL` fails the run. `--online` additionally probes data.riksdagen.se — note
+that `dok_id` is **not** zero-padded (`sfs-2006-804`), and that designations are
+confused easily (the Working Hours Act is 1982:673; 1982:80 is the Employment
+Protection Act).

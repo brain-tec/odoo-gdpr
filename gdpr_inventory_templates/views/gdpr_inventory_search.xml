@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="view_gdpr_inventory_search_transfer" model="ir.ui.view">
+        <field name="name">gdpr.inventory.search.transfer</field>
+        <field name="model">gdpr.inventory</field>
+        <field name="inherit_id" ref="gdpr_inventory.view_gdpr_inventory_filter"/>
+        <field name="arch" type="xml">
+            <xpath expr="//search/separator[last()]" position="after">
+                <separator/>
+                <filter name="has_transfer" string="Transfers Outside the EEA"
+                        domain="[('transfer_tool', '!=', 'none')]"/>
+                <filter name="needs_tia" string="Needs a TIA"
+                        domain="[('transfer_tia_required', '=', True)]"/>
+                <filter name="from_template" string="From a Template"
+                        domain="[('template_id', '!=', False)]"/>
+                <!-- Art. 30.1(e) asks for the recipients AND the third-country
+                     transfer. A row that states a mechanism but names no
+                     country answers half the question — and that is the half
+                     an auditor checks first. -->
+                <filter name="transfer_without_tool"
+                        string="Transfer Stated Without a Mechanism"
+                        domain="[('third_country_ids', '!=', False), ('transfer_tool', '=', 'none')]"/>
+            </xpath>
+        </field>
+    </record>
+
+</odoo>

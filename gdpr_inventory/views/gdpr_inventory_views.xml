@@ -60,8 +60,15 @@
                             <group>
                                 <field name="purpose_id"/>
                                 <field name="lawsection_id"/>
+                                <field name="lawsection_ref" invisible="1"/>
                                 <field name="lawsection_description"/>
                                 <field name="consent" invisible="1"/>
+                                <button name="action_open_lawsection_article"
+                                        type="object"
+                                        string="Open the provision"
+                                        class="btn-link"
+                                        icon="fa-external-link"
+                                        invisible="not lawsection_ref"/>
                             </group>
                         </page>
                         <page string="Data Description">
@@ -110,7 +117,7 @@
                                 <field name="consent_desc"/>
                             </group>
                         </page>
-                        <page string="Article 30">
+                        <page string="Article 30" name="article_30">
                             <group>
                                 <field name="dpo_partner_id"/>
                                 <field name="recipient_category_ids" widget="many2many_tags"/>

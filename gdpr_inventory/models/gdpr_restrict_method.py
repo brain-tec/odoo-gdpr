@@ -33,6 +33,21 @@ class gdpr_restrict_method(models.Model):
             _logger.info("restrict_objects: nothing to restrict for inventory %s", inventory.name)
             return
 
+        # A legal hold outranks retention whichever way the method is reached.
+        # _get_restrict_objects() already filters held objects out of the batch,
+        # but the method is also callable directly with an explicit object (a
+        # test, a server action, a future caller) — and a hold that only holds
+        # on one code path is not a hold.
+        held = objects.filtered('legal_hold')
+        if held:
+            for gdpr_object in held:
+                inventory._log_object_result(gdpr_object, 'skipped_hold', _(
+                    "Skipped: object is under legal hold (%(reason)s). The hold is released only by a GDPR Officer.") % {
+                        'reason': gdpr_object.legal_hold_reason or _('no reason stated')})
+            objects = objects - held
+            if not objects:
+                return
+
         if self.type == 'erase':
             self._restrict_erase(inventory, objects)
         elif self.type == 'hide':
@@ -54,7 +69,7 @@ class gdpr_restrict_method(models.Model):
             if not record:
                 gdpr_object.restricted = True
                 continue
-            recycle_model._recycle_gdpr_record(self, inventory, record)
+            recycle_model.sudo()._recycle_gdpr_record(self, inventory, record)
             gdpr_object.restricted = True
 
     def _restrict_hide(self, inventory, objects):
@@ -66,7 +81,7 @@ class gdpr_restrict_method(models.Model):
         for gdpr_object in objects:
             record = gdpr_object.object_id
             if record:
-                record.write({'active': False})
+                record.sudo().write({'active': False})
             gdpr_object.restricted = True
 
     def _restrict_pseudo(self, inventory, objects):
@@ -78,7 +93,7 @@ class gdpr_restrict_method(models.Model):
         for gdpr_object in objects:
             record = gdpr_object.object_id
             if record:
-                record.write(values)
+                record.sudo().write(values)
             gdpr_object.restricted = True
 
     @api.model
