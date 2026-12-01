@@ -67,9 +67,18 @@ class GdprLog(models.Model):
     restriction_domain = fields.Char()
     restriction_method = fields.Char()
     result = fields.Selection(
-        selection=[('restricted', 'Restricted'), ('skipped_hold', 'Skipped (Legal Hold)'), ('failed', 'Failed')],
+        selection=[
+            ('restricted', 'Restricted'),
+            ('fields_restricted', 'Fields Cleared'),
+            ('skipped_hold', 'Skipped (Legal Hold)'),
+            ('failed', 'Failed'),
+        ],
         string='Result',
-        help="restricted: the record was restricted. skipped_hold: the record was under legal hold and left untouched. failed: the restriction raised an error.")
+        help="restricted: the record was restricted (erased or archived). "
+             "fields_restricted: the record is kept and its personal data "
+             "fields were cleared — a different outcome from restricted, and "
+             "not a failure. skipped_hold: the record was under legal hold and "
+             "left untouched. failed: the restriction raised an error.")
     note = fields.Text(string='Note')
 
 class gdpr_lawsection(models.Model):
@@ -113,15 +122,13 @@ class gdpr_lawsection(models.Model):
         help="European Legislation Identifier, e.g. "
              "http://data.europa.eu/eli/reg/2016/679/oj",
     )
-    national_law_ids = fields.Many2many(
-        comodel_name='gdpr.law.provision',
-        relation='gdpr_lawsection_provision_rel',
-        column1='lawsection_id',
-        column2='provision_id',
-        string='Swedish provisions',
-        help="Provisions of SFS 2018:218 that qualify this basis. Several of "
-             "the EU grounds are restricted by the national act.",
-    )
+    # national_law_ids lives in gdpr_law_se, not here.
+    #
+    # gdpr.law.provision is owned by gdpr_law_se, which gdpr_inventory does not
+    # depend on. Declared here, Odoo degraded the comodel to the abstract
+    # `_unknown` model: the field "existed", the relation table was created
+    # WITHOUT a foreign key, and a warning was logged on every installation.
+    # A field that is half there is worse than a field that is absent.
 
     @api.depends('article_ref')
     def _compute_law_article(self):
@@ -154,6 +161,15 @@ class gdpr_lawsection(models.Model):
         except KeyError:
             # gdpr_law_se is not installed: the bases work without a national
             # qualifier, they just have none yet.
+            return True
+        # The field itself is declared by gdpr_law_se, so when the model is
+        # absent the field is absent too — writing to it would raise. Check
+        # both: a model can exist in the registry while the field was not
+        # loaded (a partially updated module).
+        if 'national_law_ids' not in self._fields:
+            _logger.info(
+                "gdpr.lawsection: gdpr.law.provision exists but "
+                "national_law_ids is not declared; skipping the national link")
             return True
         mapping = {
             'gdpr_inventory.lawfullness_obligation': [(2, 1)],

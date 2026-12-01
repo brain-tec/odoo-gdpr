@@ -4,7 +4,7 @@ from dateutil.relativedelta import relativedelta
 
 from odoo import models,  fields,  api,  _
 from odoo.tools.safe_eval import safe_eval
-from odoo.exceptions import UserError, AccessError
+from odoo.exceptions import UserError, AccessError, ValidationError
 
 _logger = logging.getLogger(__name__)
 
@@ -39,7 +39,12 @@ class gdpr_inventory(models.Model):
     name = fields.Char(string="Name", translate=True, required=True)
     color = fields.Integer(string='Color Index')
     # state_id = fields.Many2one(comodel_name='gdpr.inventory.state', default=_default_state_id, string='State', group_expand='_expand_stages')
-    state = fields.Selection(selection=[("draft","Draft"),("active","Active"),("ceased","Ceased")], default="draft")
+    state = fields.Selection(
+        selection=[("draft", "Draft"), ("ongoing", "Ongoing"), ("deprecated", "Deprecated")],
+        string="State", default="draft", required=True, tracking=True,
+        help="Draft: being written, not yet in force. Ongoing: the processing "
+             "is active and its retention runs. Deprecated: the processing has "
+             "ended; the record is kept for accountability (Art. 5(2)).")
     type_of_personal_data = fields.Selection(selection=[('general', 'General'), ('special', 'Special Category'), ('child', 'Childs consent'), ('criminal', 'Criminal related')], string="Type",
          help="General: non sensitive personal data,   Special: sensitive personal data,  Child consent: personal data concerning under aged persons,  Criminal relared:  personal data relating to criminal convictions and offences")
     role = fields.Selection(selection=[('controller', 'Controller'), ('processor', 'Processor')], string='Our Role', default='controller', required=True, tracking=True)
@@ -83,7 +88,7 @@ class gdpr_inventory(models.Model):
     dpo_partner_id = fields.Many2one(comodel_name='res.partner', string='Data Protection Officer', tracking=True, help="The data protection officer responsible for this processing activity.")
     recipient_category_ids = fields.Many2many(comodel_name='gdpr.recipient_category', string='Recipient Categories', tracking=True, help="Categories of recipients to whom the personal data are disclosed.")
     third_country_ids = fields.Many2many(comodel_name='res.country', string='Third Countries', tracking=True, help="Third countries or international organisations to which personal data are transferred.")
-    transfer_safeguards = fields.Text(string='Transfer Safeguards', tracking=True, translate=True, help="Safeguards for transfers to third countries, e.g. standard data protection clauses (Art. 46).")
+    transfer_safeguards = fields.Text(string='Transfer Safeguards', tracking=True, translate=True, help="Safeguards for transfers to third countries, e.g. standard data protection clauses (Art. 46). This is the canonical field: gdpr_inventory_templates mirrors it as 'Supplementary Measures' (Art. 44-49).")
     retention_months = fields.Integer(string='Retention (Months)', tracking=True, help="Number of months the personal data may be stored, counted from the creation of this inventory.")
     retention_date = fields.Date(string='Retention Date', compute='_compute_retention_date', store=True, help="Date when the retention period expires.")
 
@@ -104,7 +109,12 @@ class gdpr_inventory(models.Model):
     restrict_desc = fields.Text(string='Restriction Description', tracking=True, translate=True, help="A description of how the data items covered by this inventory can be identified.")
     restrict_scheduled_time = fields.Date(help="Time when the restriction will be applied")
     # restrict_time_days = fields.Integer(string='Restrict time', help="Number of days before this data will be restricted", tracking=True)
-    restrict_method_id = fields.Many2one(comodel_name="gdpr.restrict_method", string="Restrict Method", tracking=True)
+    restrict_method_id = fields.Many2one(
+        comodel_name="gdpr.restrict_method", string="Restrict Method", tracking=True,
+        help="Erase deletes the record. Hide archives it. Pseudonymisation "
+             "replaces the values in the listed fields. Clear Fields removes "
+             "the values and KEEPS the record — the method for a record that "
+             "must be preserved while the personal data in it must not.")
     restrict_domain = fields.Text(string='Restrict Domain', help="Domain for identifying records that should be restricted.\n%s\n* restrict_days: Restrict time of this inventory" % common_eval_vars, default='[]')
     restrict_domain_advanced = fields.Boolean(string='Advanced Domain')
     restrict_domain_code = fields.Text(string='Restrict Domain Code', help="Python code that will be executed before domain evaluation. Any variables defined here will be available during domain evaluation.\n%s" % common_eval_vars)
@@ -121,13 +131,13 @@ class gdpr_inventory(models.Model):
 
     @api.depends('object_ids','object_ids.object_id')
     def _object_count(self):
-        self.ensure_one()
-        self.object_count = len(self.object_ids.mapped('object_id'))
+        for rec in self:
+            rec.object_count = len(rec.object_ids.mapped('object_id'))
 
     @api.depends('consent_ids')
     def _consent_count(self):
-        self.ensure_one()
-        self.consent_count = len(self.consent_ids)
+        for rec in self:
+            rec.consent_count = len(rec.consent_ids)
 
     @api.depends('create_date', 'retention_months')
     def _compute_retention_date(self):
@@ -137,11 +147,14 @@ class gdpr_inventory(models.Model):
             else:
                 rec.retention_date = False
 
-    @api.depends('object_ids','object_ids.partner_id')  
+    @api.depends('object_ids','object_ids.partner_id')
     def _partner_ids(self):
-        self.ensure_one()
-        self.partner_ids = self.object_ids.mapped('partner_id')
-        self.partner_count = len(self.partner_ids)
+        # A compute runs on the whole recordset, never on one record: the
+        # ensure_one() that used to sit here raised "too many values to unpack"
+        # the moment two inventories were computed in the same batch.
+        for rec in self:
+            rec.partner_ids = rec.object_ids.mapped('partner_id')
+            rec.partner_count = len(rec.partner_ids)
 
     @api.onchange('restrict_method_id')
     def onchange_restrict_method_id(self):
@@ -154,12 +167,54 @@ class gdpr_inventory(models.Model):
             if not self.env['ir.model.fields'].search_count([('model_id', '=', self.inventory_model.id), ('name', '=', 'active')]):
                 raise UserError("Model %s (%s) can not be hidden because it does not have an 'active' field." % (self.inventory_model.name, self.inventory_model.model))
 
+    # Odoo's own columns. Clearing them corrupts the record, not the data in it.
+    _UNCLEARABLE_FIELD_NAMES = ('id', 'create_date', 'write_date',
+                                'create_uid', 'write_uid', 'display_name')
+
+    @api.constrains('fields_ids', 'restrict_method_id')
+    def _check_clearable_fields(self):
+        """Refuse a field that cannot be cleared, at configuration time.
+
+        Discovering at run time that the list contains `id` or a required field
+        is too late: someone has already relied on the retention rule.
+        """
+        for inventory in self:
+            if inventory.restrict_method_id.type != 'fields':
+                continue
+            problems = []
+            model = inventory.inventory_model.model if inventory.inventory_model else None
+            python_fields = self.env[model]._fields if model in self.env else {}
+            for field in inventory.fields_ids:
+                # `ir.model.fields.required` is not the whole truth: res.partner
+                # .name is not `required` in the ORM, yet a check constraint
+                # refuses an empty value. Read the live definition too.
+                live = python_fields.get(field.name)
+                if field.name in self._UNCLEARABLE_FIELD_NAMES:
+                    problems.append(_("%(f)s is one of Odoo's own columns",
+                                      f=field.name))
+                elif field.required or (live is not None and live.required):
+                    problems.append(_("%(f)s is required and cannot be emptied",
+                                      f=field.name))
+                elif field.compute and not field.inverse:
+                    problems.append(_("%(f)s is computed without an inverse",
+                                      f=field.name))
+                elif field.ttype == 'boolean':
+                    problems.append(_(
+                        "%(f)s is a Boolean: False means 'no', not 'empty'. "
+                        "Clearing it would fabricate an answer", f=field.name))
+            if problems:
+                raise ValidationError(_(
+                    "Inventory '%(name)s' clears fields, but: %(problems)s",
+                    name=inventory.name, problems="; ".join(problems)))
+
     def _expand_stages(self, stages, domain):
         return self.env['gdpr.inventory.state'].search([])
 
     def _manual_count(self):
-        self.ensure_one()
-        self.manual_count = self.env['gdpr.object'].search_count([('manual', '=', True), ('restricted', '=', False), ('gdpr_id', '=', self.id)])
+        for rec in self:
+            rec.manual_count = self.env['gdpr.object'].search_count([
+                ('manual', '=', True), ('restricted', '=', False),
+                ('gdpr_id', '=', rec.id)])
     
     def _compute_log_count(self):
         for rec in self:
@@ -375,6 +430,7 @@ class gdpr_inventory(models.Model):
             'would_restrict': self.env['gdpr.object'],
             'held': self.env['gdpr.object'],
             'restricted': self.env['gdpr.object'],
+            'fields_restricted': self.env['gdpr.object'],
             'failed': self.env['gdpr.object'],
         }
         if not (self.data_local and self.restrict_method_id):
@@ -399,8 +455,15 @@ class gdpr_inventory(models.Model):
 
         # Flag the objects and log the restriction before anything is changed, so an
         # interrupted run can be inspected and resumed instead of leaving half a batch.
-        objects.write({'restricted': True})
-        self._log_restriction(note=_("%(count)s object(s) under legal hold were skipped.") % {'count': len(held)} if held else None)
+        #
+        # NOT for `fields`: that method keeps the record, so flagging it
+        # `restricted` would record a preserved contract as erased. The method
+        # sets `fields_restricted` on each object instead, and the log says so.
+        if self.restrict_type != 'fields':
+            objects.write({'restricted': True})
+        self._log_restriction(
+            result='fields_restricted' if self.restrict_type == 'fields' else 'restricted',
+            note=_("%(count)s object(s) under legal hold were skipped.") % {'count': len(held)} if held else None)
         self.env.cr.commit()
 
         # The held objects are not in `objects` and therefore never flagged. Their
@@ -425,7 +488,15 @@ class gdpr_inventory(models.Model):
                         'model': gdpr_object.object_model,
                         'res_id': gdpr_object.object_res_id,
                         'error': e})
-        summary['restricted'] = objects - failed
+        if self.restrict_type == 'fields':
+            # A field-cleared object is neither restricted nor failed. It gets
+            # its own bucket so the run summary does not call it erased.
+            summary['fields_restricted'] = objects - failed
+            for gdpr_object in objects - failed:
+                self._log_object_result(gdpr_object, 'fields_restricted', _(
+                    "Fields cleared; the record is kept."))
+        else:
+            summary['restricted'] = objects - failed
         summary['failed'] = failed
         if failed:
             _logger.warning('restrict_objects: %s of %s objects failed for inventory %s, %s were skipped because of legal hold',
@@ -434,7 +505,7 @@ class gdpr_inventory(models.Model):
 
     @api.model
     def _cron_restrict(self):
-        gdpr_inventory_ids = self.env["gdpr.inventory"].search([("state","=","active")])
+        gdpr_inventory_ids = self.env["gdpr.inventory"].search([("state", "=", "ongoing")])
         for gdpr_inventory_id in gdpr_inventory_ids:
             try:
                 with self.env.cr.savepoint():
